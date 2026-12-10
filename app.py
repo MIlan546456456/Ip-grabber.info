@@ -11,7 +11,12 @@ from flask import Flask, request, render_template_string, jsonify
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 
-WEBHOOK_URL = os.environ.get("https://discord.com/api/webhooks/1580391267077066784/RAlBDfQc8goBvgASPDO4A6at9uqE3uTEvEMgmW4WkG_AGYy517miuw9Okkgv5ZWWVT0S")
+def get_webhook():
+    value = os.getenv("DISCORD_WEBHOOK_URL")
+    if not value:
+        value = os.getenv("WEBHOOK_URL")
+    return value.strip() if value else None
+
 
 PAGE = """
 <!DOCTYPE html>
@@ -45,6 +50,9 @@ PAGE = """
             border-radius: 7px;
             cursor: pointer;
         }
+        button:disabled {
+            opacity: 0.6;
+        }
         #status {
             margin-top: 18px;
         }
@@ -54,10 +62,10 @@ PAGE = """
 <main>
     <h2>System Diagnostics</h2>
     <p>
-        This page can submit browser and network diagnostics
-        to the site administrator.
+        This page submits browser diagnostics and
+        approximate network location to the administrator.
     </p>
-    <p>Information is sent only after you give consent.</p>
+    <p>Nothing is submitted until you give consent.</p>
 
     <button id="send" onclick="sendDiagnostics()">
         Agree and send diagnostics
@@ -72,7 +80,7 @@ async function sendDiagnostics() {
     const status = document.getElementById("status");
 
     button.disabled = true;
-    status.textContent = "Sending diagnostics...";
+    status.textContent = "Sending...";
 
     const diagnostics = {
         timestamp: new Date().toISOString(),
@@ -89,9 +97,7 @@ async function sendDiagnostics() {
     try {
         const response = await fetch("/diagnostics", {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: {"Content-Type": "application/json"},
             body: JSON.stringify(diagnostics)
         });
 
@@ -101,9 +107,9 @@ async function sendDiagnostics() {
             throw new Error(result.error || "Request failed");
         }
 
-        status.textContent = "Diagnostics successfully sent.";
+        status.textContent = "Diagnostics sent successfully.";
     } catch (error) {
-        status.textContent = "Delivery failed: " + error.message;
+        status.textContent = "Failed: " + error.message;
         button.disabled = false;
     }
 }
@@ -120,25 +126,31 @@ def index():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "online"})
+    return jsonify({
+        "status": "online",
+        "webhook_configured": bool(get_webhook())
+    })
 
 
 @app.route("/diagnostics", methods=["POST"])
 def diagnostics():
-    if not WEBHOOK_URL:
-        app.logger.error("DISCORD_WEBHOOK_URL is missing")
+    webhook = get_webhook()
+
+    if not webhook:
+        app.logger.error(
+            "Neither DISCORD_WEBHOOK_URL nor WEBHOOK_URL is configured"
+        )
         return jsonify({
-            "error": "Server webhook is not configured"
+            "error": "Webhook environment variable is missing"
         }), 500
 
+    # Only accept a valid visitor-provided diagnostics payload.
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
-        return jsonify({
-            "error": "Invalid diagnostics payload"
-        }), 400
+        return jsonify({"error": "Invalid payload"}), 400
 
-    # Only use a valid address observed by the server.
+    # This is the connection address visible to the server.
     remote_ip = request.remote_addr
     try:
         ipaddress.ip_address(remote_ip)
@@ -173,10 +185,9 @@ def diagnostics():
         "browser_diagnostics": data
     }
 
-    # Do not log or expose the webhook URL.
     payload = {
         "embeds": [{
-            "title": "Consented Website Diagnostics",
+            "title": "Consented Browser Diagnostics",
             "color": 5793266,
             "description": (
                 "```json\n"
@@ -188,23 +199,30 @@ def diagnostics():
 
     try:
         response = requests.post(
-            WEBHOOK_URL,
+            webhook,
             json=payload,
             timeout=15
         )
         response.raise_for_status()
 
     except requests.RequestException:
-        app.logger.exception("Discord webhook delivery failed")
+        app.logger.exception("Webhook delivery failed")
         return jsonify({
-            "error": "Discord delivery failed. Check server logs."
+            "error": "Webhook delivery failed"
         }), 502
 
     return jsonify({"status": "sent"}), 200
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+
+    app.logger.info(
+        "Webhook configured: %s",
+        bool(get_webhook())
+    )
+
     app.run(
         host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
+        port=port
     )
