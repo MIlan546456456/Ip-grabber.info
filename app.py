@@ -2,101 +2,181 @@
 import os
 import json
 import datetime
-import requests
+import logging
+import ipaddress
 
-from flask import Flask, request, render_template_string
+import requests
+from flask import Flask, request, render_template_string, jsonify
 
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
 
-WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
+WEBHOOK_URL = os.environ.get("https://discord.com/api/webhooks/1580391267077066784/RAlBDfQc8goBvgASPDO4A6at9uqE3uTEvEMgmW4WkG_AGYy517miuw9Okkgv5ZWWVT0S")
 
 PAGE = """
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>System Diagnostics</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #17191f;
+            color: white;
+            display: grid;
+            place-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+        main {
+            background: #242832;
+            padding: 30px;
+            border-radius: 12px;
+            max-width: 420px;
+            text-align: center;
+        }
+        button {
+            background: #5865f2;
+            color: white;
+            border: 0;
+            padding: 13px 22px;
+            border-radius: 7px;
+            cursor: pointer;
+        }
+        #status {
+            margin-top: 18px;
+        }
+    </style>
 </head>
 <body>
+<main>
     <h2>System Diagnostics</h2>
-    <p>This page sends browser and network diagnostics
-    to the site administrator after consent.</p>
+    <p>
+        This page can submit browser and network diagnostics
+        to the site administrator.
+    </p>
+    <p>Information is sent only after you give consent.</p>
 
-    <button onclick="sendDiagnostics()">
+    <button id="send" onclick="sendDiagnostics()">
         Agree and send diagnostics
     </button>
 
-    <script>
-    async function sendDiagnostics() {
-        const diagnostics = {
-            timestamp: new Date().toISOString(),
-            user_agent: navigator.userAgent,
-            language: navigator.language,
-            platform: navigator.platform,
-            timezone:
-                Intl.DateTimeFormat().resolvedOptions().timeZone,
-            screen: screen.width + "x" + screen.height,
-            viewport: innerWidth + "x" + innerHeight,
-            referrer: document.referrer
-        };
+    <p id="status"></p>
+</main>
 
+<script>
+async function sendDiagnostics() {
+    const button = document.getElementById("send");
+    const status = document.getElementById("status");
+
+    button.disabled = true;
+    status.textContent = "Sending diagnostics...";
+
+    const diagnostics = {
+        timestamp: new Date().toISOString(),
+        user_agent: navigator.userAgent,
+        language: navigator.language,
+        platform: navigator.platform,
+        timezone:
+            Intl.DateTimeFormat().resolvedOptions().timeZone,
+        screen: screen.width + "x" + screen.height,
+        viewport: innerWidth + "x" + innerHeight,
+        referrer: document.referrer
+    };
+
+    try {
         const response = await fetch("/diagnostics", {
             method: "POST",
-            headers: {"Content-Type": "application/json"},
+            headers: {
+                "Content-Type": "application/json"
+            },
             body: JSON.stringify(diagnostics)
         });
 
-        alert(response.ok
-            ? "Diagnostics sent."
-            : "Send failed.");
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || "Request failed");
+        }
+
+        status.textContent = "Diagnostics successfully sent.";
+    } catch (error) {
+        status.textContent = "Delivery failed: " + error.message;
+        button.disabled = false;
     }
-    </script>
+}
+</script>
 </body>
 </html>
 """
 
 
-@app.route("/")
+@app.route("/", methods=["GET"])
 def index():
     return render_template_string(PAGE)
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "online"})
 
 
 @app.route("/diagnostics", methods=["POST"])
 def diagnostics():
     if not WEBHOOK_URL:
-        return {"error": "Webhook not configured"}, 500
+        app.logger.error("DISCORD_WEBHOOK_URL is missing")
+        return jsonify({
+            "error": "Server webhook is not configured"
+        }), 500
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
 
-    # Server-observed connection address.
-    ip = request.remote_addr
+    if not isinstance(data, dict):
+        return jsonify({
+            "error": "Invalid diagnostics payload"
+        }), 400
 
+    # Only use a valid address observed by the server.
+    remote_ip = request.remote_addr
     try:
-        result = requests.get(
-            f"https://ipapi.co/{ip}/json/",
-            timeout=10
-        )
-        result.raise_for_status()
-        geo = result.json()
-    except requests.RequestException:
-        geo = {}
+        ipaddress.ip_address(remote_ip)
+    except (ValueError, TypeError):
+        remote_ip = None
+
+    geo = {}
+
+    if remote_ip:
+        try:
+            lookup = requests.get(
+                f"https://ipapi.co/{remote_ip}/json/",
+                timeout=10
+            )
+            lookup.raise_for_status()
+            geo = lookup.json()
+
+            if geo.get("error"):
+                geo = {}
+
+        except requests.RequestException:
+            app.logger.exception("Geolocation lookup failed")
 
     report = {
         "timestamp": datetime.datetime.now(
             datetime.timezone.utc
         ).isoformat(),
-        "visitor_ip": ip,
         "country": geo.get("country_name"),
         "region": geo.get("region"),
         "city": geo.get("city"),
-        "postal": geo.get("postal"),
         "timezone": geo.get("timezone"),
-        "isp": geo.get("org"),
         "browser_diagnostics": data
     }
 
+    # Do not log or expose the webhook URL.
     payload = {
         "embeds": [{
-            "title": "Website Visitor Diagnostics",
+            "title": "Consented Website Diagnostics",
             "color": 5793266,
             "description": (
                 "```json\n"
@@ -113,10 +193,14 @@ def diagnostics():
             timeout=15
         )
         response.raise_for_status()
-    except requests.RequestException:
-        return {"error": "Webhook delivery failed"}, 502
 
-    return {"status": "sent"}
+    except requests.RequestException:
+        app.logger.exception("Discord webhook delivery failed")
+        return jsonify({
+            "error": "Discord delivery failed. Check server logs."
+        }), 502
+
+    return jsonify({"status": "sent"}), 200
 
 
 if __name__ == "__main__":
