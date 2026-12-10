@@ -8,7 +8,7 @@ from flask import Flask, request, render_template_string
 
 app = Flask(__name__)
 
-WEBHOOK_URL = os.environ["https://discord.com/api/webhooks/1580391267077066784/RAlBDfQc8goBvgASPDO4A6at9uqE3uTEvEMgmW4WkG_AGYy517miuw9Okkgv5ZWWVT0S"]
+WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
 PAGE = """
 <!DOCTYPE html>
@@ -18,8 +18,9 @@ PAGE = """
 </head>
 <body>
     <h2>System Diagnostics</h2>
-    <p>This page can send browser and network
-    diagnostics to the site administrator.</p>
+    <p>This page sends browser and network diagnostics
+    to the site administrator after consent.</p>
+
     <button onclick="sendDiagnostics()">
         Agree and send diagnostics
     </button>
@@ -44,7 +45,9 @@ PAGE = """
             body: JSON.stringify(diagnostics)
         });
 
-        alert(response.ok ? "Diagnostics sent." : "Send failed.");
+        alert(response.ok
+            ? "Diagnostics sent."
+            : "Send failed.");
     }
     </script>
 </body>
@@ -59,9 +62,12 @@ def index():
 
 @app.route("/diagnostics", methods=["POST"])
 def diagnostics():
+    if not WEBHOOK_URL:
+        return {"error": "Webhook not configured"}, 500
+
     data = request.get_json(silent=True) or {}
 
-    # Use the connection address observed by the server.
+    # Server-observed connection address.
     ip = request.remote_addr
 
     try:
@@ -114,4 +120,7 @@ def diagnostics():
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
